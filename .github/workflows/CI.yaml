@@ -1,0 +1,237 @@
+name: "Devops Workflow"
+
+on: 
+  push:  
+    branches: ["main"]
+
+  pull_request: 
+    branches: ["main"]  
+
+  workflow_dispatch:   #workflow li mannualy triger garna milxa
+    inputs:  #user bata input lina milxa
+      environment:
+        description: "select the environment to deploy"   
+        required: true #choose garini parxa
+        default: "dev" #default value
+        type: choice
+        options:
+          - dev
+          - staging
+
+          
+concurrency:              
+  group: ${{github.workflow}}-${{github.ref}}  #group name same hunu parxa jasko multiple run control garna cha 
+  cancel-in-progress: true  
+
+env:
+   NODE_VERSION: "20.x"
+   POSTGRES_VERSION: "16"
+   DOCKER_REGISTRY: ghcr.io
+   IMAGE_NAME: ${{github.repository}}
+
+
+jobs:
+    CODE_QUALITY:
+        name: "Code Quality"
+        runs-on: ubuntu-latest
+        
+        steps:
+          - name: "Checkout code"
+            uses: actions/Checkout@v3
+            with:
+              fetch-depth: 0
+
+          - name: "Setup pnpm" 
+            uses: pnpm/action-Setup@v6 
+            with:
+              version: 10
+              
+          - name: "Setup ${{env.NODE_VERSION}}"
+            uses: actions/setup-node@v3
+            with: 
+                node-version: ${{env.NODE_VERSION}}
+                cache: "pnpm"  #pnpm dependency li cache garxa ani next time run garda fast hunxa
+                cache-dependency-path: | #kunche lockfile ko dependency cache garna cha vanera specify garna milxa
+                    f/pnpm-lock.yaml
+                    b/pnpm-lock.yaml       
+
+          - name: "Install dependency frontend"
+            working-directory: ./f
+            run: pnpm install --frozen-lockfile
+            
+          - name: "Install dependency backend"
+            working-directory: ./b
+            run: pnpm install --frozen-lockfile
+            
+          - name: "Run frontend lint"  #fromat ane possible bug detect garna milxa
+            working-directory: ./f
+            run: |
+              pnpm run lint --max-warnings=0
+              pnpm run format:check  
+
+          - name: "Run backend lint"
+            working-directory: ./b
+            run: |
+              pnpm run lint --max-warnings=0
+              pnpm run format:check
+              
+          - name: "typescript type check -frontend"
+            working-directory: ./f
+            run: pnpm run type-check
+            
+          - name: "typescript type check -backend" #run time dbug kam hunxa 
+            working-directory: ./b
+            run: pnpm run type-check      
+        
+    Dependency_audit:
+      name: "Dependency Audit"
+      runs-on: ubuntu-latest
+      needs: CODE_QUALITY
+
+      steps:
+        - name: "Checkout code"
+          uses: actions/Checkout@v3
+          with:
+            fetch-depth: 0
+
+        - name: "Setup pnpm"
+          uses: pnpm/action-setup@v6
+          with:
+            version: 10    
+
+        - name: "Setup ${{env.NODE_VERSION}}"
+          uses: actions/setup-node@v4
+          with:
+            cache: "pnpm"
+            cache-dependency-path: |
+              f/pnpm-lock.yaml
+              b/pnpm-lock.yaml
+            
+        - name: "audit frontend dependencies"
+          working-directory: ./f
+          run: pnpm audit --audit-level=high #yesle client ko dependency li check garxa ani high severity ko vulnerability cha vani fail hunxa if not then pass hunxa low xa vane ne pass hunxa
+
+        - name: "audit backend dependencies"
+          working-directory: ./b
+          run: pnpm audit --audit-level=high
+          
+        - name: run synk security scan #professional dependency audit garna milxa yesle vulnerability ko report generate garxa ani github code scanning ma upload garxa  professional dependency security scan pnpm audit vanda advance  it detects vlunerable package , transactive dependency issue  , known exploits, license issue , code secutity issue 
+          uses: snyk/actions/node@master
+          continue-on-error: true
+          with:
+            args: --severity-threshold=high --all-projects  --sarif-file-output=snyk.sarif
+            #--severity-threshold=high yesle high or severity ko vulnerability matra detect garxa low or medium severity ko vulnerability ignore garxa
+            #--all-projects yesle multiple project ko dependency audit garna milxa
+            #--sarif-file-output=snyk.sarif yesle snyk ko report sarif format ma generate garxa ani github code scanning ma upload garxa sarif = standard format for code scanning report
+
+        - name: upload snyk report to github code scanning #github code scanning ma snyk ko report upload garna milxa yesle github code scanning ma snyk ko report display garxa ani vulnerability ko detail ma janakari dinxa
+          uses: github/codeql-action/upload-sarif@v4
+          if: always() && hashFiles('snyk.sarif') != ''
+           #yesle snyk ko report github code scanning ma upload garxa even if snyk scan fail hunxa vani pani
+          with:
+            sarif_file: snyk.sarif    #generated report ko file name specify garna milxa
+          continue-on-error: true   #yesle error aauxa vani pani workflow fail hudaina
+        
+    scan_secutity:
+      name: "scan_secutity"
+      runs-on: ubuntu-latest
+      needs: [ "Dependency_audit"]
+      
+      steps:
+        - name: Checkout code
+          uses: actions/Checkout@v3
+          with:
+            fetch-depth: 0
+
+        - name: Run trufffle hog security scan #trufflehog is a tool that searches through git repositories for secrets, digging deep into commit history and branches. It can help identify sensitive information that may have been accidentally committed to the repository.
+          uses: trufflesecurity/trufflehog@main
+          with:
+            base: ${{github.event.before}} #starting branch ho like kha deke scanning suru garne ra default main branch ho yesle main branch ko code scanning garxa ani vulnerability detect garxa
+            head: ${{github.event.after}}  #end branch ho like yesle latest commit samma scanning gar vaneko   ani vulnerability detect garxa
+            #extra_args: --fail     #if security detect vayo vane fail hunxa
+      
+    SAST_codeQl:   #sast= static application security testing. codeql detect sqlinjection and xss. yesle code run nagare source code analyze  garera security vlunerables , bad pattern dangerous code hru detect garxa 
+      name: "sast codeql analysis"
+      runs-on: ubuntu-latest
+      needs: CODE_QUALITY
+      permissions: 
+        actions: read #workflwo ko action li read garna dine 
+        contents: read #repositery ko codel li read garna dine
+        security-events: write #yesle github ko security tab ma findings upload garna dinxa
+
+      strategy:
+        matrix:
+          languages: ["typescript","javascript"] 
+
+      steps:
+        - name: Checkout code
+          uses: actions/Checkout@v4
+          with:
+            fetch-depth: 0
+
+        - name: initiize codeql #codeql engine setup garxa. itprepare scanner , analyzer, query engine
+          uses: github/codeql-action/init@v3
+          with:
+            languages: ${{matrix.languages}}
+            queries: security-extended, security-and-quality ##security-extended le injection, auth issue , dangerous api, secutity-and-quality le secutity + codequality due ota ni check garxa
+            
+        - name: autobuild  ##project li automatic build garna khojxa because codeql li compiled project structure chenexa analyze ko lage especially ts ko lage
+          uses: github/codeql-action/autobuild@v3    
+
+        - name: perform codeql analysis # #actual security scan garxa it scan code execute queries , generate reports and uploads findings
+          uses: github/codeql-action/analyze@v3  
+          with:
+            category: "/languages:${{matrix.languages}}"  
+
+    build:
+      name: "build and dockerImages"
+      runs-on: ubuntu-latest
+      needs: [CODE_QUALITY]
+      
+      permissions: 
+        contents: read #repositery ko code read garna permission deko 
+        packages: write  #Container Registry मा Docker image push गर्न permission deko यदि यो permission छैन भने push गर्दा permission error आउन सक्छ।
+
+      outputs:
+        client-image: $
+        
+        
+
+      steps:
+        - name: Checkout code
+          uses: actions/Checkout@v4
+          with:
+             fetch-depth:  0
+
+        - name: setup pnpm
+          uses: pnpm/action-setup@v6
+          with:
+            version: 10     
+             
+        - name: setup node${{env.NODE_VERSION}}
+          uses: actions/setup-node@v4
+          with:
+            node-version: ${{env.NODE_VERSION}}
+            cache: "pnpm"
+            cache-dependency-path: |
+             f/pnpm-lock.yml     
+             b/pnpm-lock.yml
+
+        - name: build react application
+          working-directory: ./f 
+          run: |
+            pnpm ci 
+            pnpm run build
+        - name: build node application
+          working-directory: ./b
+          run: |
+            pnpm ci 
+            pnpm run build    
+
+        - name: upload build artifacts
+          uses: actions/upload-artifact@v4
+          with:
+            name: client-build-${{github.sha}} #latest commit + client-build
+            path: f/dist/  #यहाँ path भनेको GitHub Actions runner मा कुन folder/file लाई artifact को रूपमा upload गर्ने? भन्ने हो।
+            retention-days: 7 #Artifact maximum 7 days राख।त्यसपछि GitHub ले हटाउन सक्छ। 
+        

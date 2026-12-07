@@ -1,0 +1,85 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: backend-deployment
+  namespace: devopsify
+
+spec:
+  replicas: 1
+  selector: 
+    matchLabels:
+      app: backend 
+
+  template: 
+    metadata: 
+      labels: 
+        app: backend
+
+    spec:
+      containers: 
+        - name: backend-container
+          image: lovkush2/backend:v1
+          imagePullPolicy: IfNotPresent
+          ports: 
+            - containerPort: 3000
+          envFrom:
+            - configMapRef:
+                name: devops-config
+
+          env:
+            - name: DB_USER
+              valueFrom:
+                secretKeyRef:
+                  name: pern-secrets
+                  key: POSTGRES_USER
+
+            - name: DB_NAME
+              valueFrom:
+                secretKeyRef:
+                  name: pern-secrets
+                  key: POSTGRES_DB
+
+            - name: DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: pern-secrets
+                  key: POSTGRES_PASSWORD
+
+          startupProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            failureThreshold: 30
+            periodSeconds: 5
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            initialDelaySeconds: 15
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: backend-service
+  namespace: devopsify
+spec:
+  selector:
+    app: backend
+  ports:
+    - name: http
+      port: 8000
+      targetPort: 8000
+  type: ClusterIP                           
